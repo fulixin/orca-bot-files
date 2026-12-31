@@ -173,6 +173,50 @@ test('tree lists everything and preview returns only validated text', async () =
   }
 })
 
+test('Git file states stay exact and folder summaries use stable A > M > U priority', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'bot-git-status-')))
+  try {
+    mkdirSync(join(root, 'src'), { recursive: true })
+    mkdirSync(join(root, 'mixed'), { recursive: true })
+    writeFileSync(join(root, 'src', 'modified.txt'), 'baseline')
+    writeFileSync(join(root, 'mixed', 'modified.txt'), 'baseline')
+    const git = args => execFileSync('/usr/bin/git', args, { cwd: root, stdio: 'ignore' })
+    git(['init', '--quiet'])
+    git(['config', 'user.name', 'Bot Files Test'])
+    git(['config', 'user.email', 'test@example.invalid'])
+    git(['add', '--', 'src/modified.txt', 'mixed/modified.txt'])
+    git(['commit', '--quiet', '-m', 'baseline'])
+    writeFileSync(join(root, 'src', 'modified.txt'), 'modified')
+    writeFileSync(join(root, 'src', 'added.txt'), 'added')
+    git(['add', '--', 'src/added.txt'])
+    writeFileSync(join(root, 'mixed', 'modified.txt'), 'modified')
+    writeFileSync(join(root, 'mixed', 'untracked.txt'), 'untracked')
+    mkdirSync(join(root, 'untracked'))
+    writeFileSync(join(root, 'untracked', 'loose.txt'), 'untracked')
+
+    const data = snap(root)
+    let call
+    register(
+      { events: { on() {} }, panels: { post() {}, handle: (_, fn) => (call = fn) } },
+      async id => ({ ...selection(data, bots, id), home: root }),
+    )
+    const tree = await call({ workspaceId: home.worktreeId, bot: 'a',
+      root: 'path:' + root, op: 'tree' })
+    const rows = new Map(tree.rows.map(row => [row.path, row]))
+    assert.equal(rows.get('src/modified.txt').gitStatus, 'M')
+    assert.equal(rows.get('src/added.txt').gitStatus, 'A')
+    assert.equal(rows.get('src').gitStatus, 'A')
+    assert.equal(rows.get('mixed/modified.txt').gitStatus, 'M')
+    assert.equal(rows.get('mixed/untracked.txt').gitStatus, 'U')
+    assert.equal(rows.get('mixed').gitStatus, 'M')
+    assert.equal(rows.get('untracked/loose.txt').gitStatus, 'U')
+    assert.equal(rows.get('untracked').gitStatus, 'U')
+    assert.equal(tree.rootStatus, 'A')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('a switch during validation or cancellation before dispatch cannot release stale text', async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'bot-switch-')))
   try {

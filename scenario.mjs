@@ -20,7 +20,7 @@ const roster = await bots()
 assert.ok(roster.length >= 1, '该实机场景需要至少一个本地 Bot')
 const real = await snapshot()
 const names = (await command(['bot', 'list', '--environment', 'local', '--json'])).bots
-assert.deepEqual(roster.map(b => b.id).sort(), names.map(b => b.id).sort(),
+assert.ok(roster.map(b => b.id).sort().join('\n') === names.map(b => b.id).sort().join('\n'),
   '真实回放必须覆盖本机 CLI 的全部 Bot')
 const idOf = b => 'folder:' + b.folderWorkspaceId
 const linked = roster.find(b => b.projectId)
@@ -30,14 +30,32 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'bot-files-')))
 try {
   mkdirSync(join(root, 'src', 'deep'), { recursive: true })
   mkdirSync(join(root, 'node_modules', 'pkg'), { recursive: true })
-  mkdirSync(join(root, '.git'))
-  writeFileSync(join(root, 'src', 'demo.txt'), '<img src=x>中文')
+  mkdirSync(join(root, 'modified-area'))
+  mkdirSync(join(root, 'mixed-area'))
+  mkdirSync(join(root, 'untracked-area'))
+  writeFileSync(join(root, 'src', 'demo.txt'), 'baseline')
   writeFileSync(join(root, 'src', 'deep', 'inner.md'), 'nested')
   writeFileSync(join(root, 'node_modules', 'pkg', 'i.js'), 'dep')
-  writeFileSync(join(root, '.git', 'config'), 'git')
+  writeFileSync(join(root, 'modified-area', 'tracked.txt'), 'baseline')
+  writeFileSync(join(root, 'mixed-area', 'tracked.txt'), 'baseline')
   writeFileSync(join(root, '.env'), 'secret')
   symlinkSync(join(root, 'src', 'demo.txt'), join(root, 'link.txt'))
   execFileSync('/usr/bin/mkfifo', [join(root, 'pipe')])
+  execFileSync('/usr/bin/git', ['init', '--quiet'], { cwd: root })
+  execFileSync('/usr/bin/git', ['config', 'user.name', 'Bot Files Scenario'], { cwd: root })
+  execFileSync('/usr/bin/git', ['config', 'user.email', 'scenario@example.invalid'], { cwd: root })
+  execFileSync('/usr/bin/git', ['add', '--', 'src/demo.txt', 'src/deep/inner.md',
+    'modified-area/tracked.txt', 'mixed-area/tracked.txt'], { cwd: root })
+  execFileSync('/usr/bin/git', ['commit', '--quiet', '-m', 'scenario baseline'], { cwd: root })
+  writeFileSync(join(root, 'src', 'demo.txt'), '<img src=x>中文')
+  writeFileSync(join(root, 'modified-area', 'tracked.txt'), 'modified')
+  writeFileSync(join(root, 'mixed-area', 'tracked.txt'), 'modified')
+  writeFileSync(join(root, 'mixed-area', 'untracked.txt'), 'untracked')
+  writeFileSync(join(root, 'untracked-area', 'loose.txt'), 'untracked')
+  writeFileSync(join(root, 'src', 'added.js'), 'added')
+  execFileSync('/usr/bin/git', ['add', '--', 'src/added.js'], { cwd: root })
+  for (const directory of ['branches', 'hooks', 'info', 'logs'])
+    rmSync(join(root, '.git', directory), { recursive: true, force: true })
   // Use real folder IDs and a temporary directory for file operations.
   const full = {
     worktrees: [
@@ -98,7 +116,8 @@ try {
   const rows = () => [...tree.querySelectorAll('button[title]')]
   const title = (label) => rows().find((x) => x.title === label)
   const rel = (path) => basename(root) + ' / ' + path
-  for (let n = 0; n < 250 && !title(rel('src/demo.txt')); n++) await delay(20)
+  const projectLabel = basename(root)
+  for (let n = 0; n < 250 && !title(projectLabel); n++) await delay(20)
   assert.equal(changed.length, 1, '面板应订阅工作区切换事件')
 
   // 面板没有筛选框、下拉框或刷新按钮
@@ -129,57 +148,128 @@ try {
   documentChanged({ content: { kind: 'text', text: token } })
   globalThis.document = panelDocument
   assert.equal(document.getElementById('refresh'), null)
+  const treeData = await handler({ workspaceId, bot: linked.id, root: 'path:' + root, op: 'tree' })
+  let rootOpen = false
+  let allOpen = false
+  const closedFolders = new Set()
+  const currentIndex = path => {
+    if (path === projectLabel) return 0
+    if (!rootOpen) return -1
+    let index = 1
+    let hidden = ''
+    for (const row of treeData.rows) {
+      if (hidden && row.path.startsWith(hidden)) continue
+      hidden = ''
+      if (row.path === path) return index
+      if (row.folder && (!allOpen || closedFolders.has(row.path)) ) hidden = row.path + '/'
+      index++
+    }
+    return -1
+  }
+  const scrollTo = async path => {
+    const index = currentIndex(path)
+    assert.ok(index >= 0, `展开状态中应包含 ${path}`)
+    tree.scrollTop = index * 26
+    tree.dispatchEvent(new window.Event('scroll'))
+    await delay(0)
+    return title(rel(path))
+  }
+  const clickFolder = async path => {
+    const button = await scrollTo(path)
+    button.click()
+    if (allOpen) {
+      if (closedFolders.has(path)) closedFolders.delete(path)
+      else closedFolders.add(path)
+    }
+    return button
+  }
 
-  // 关联项目下的全部文件自动展示：嵌套、隐藏、依赖目录都在，不做名称过滤
-  const projectLabel = basename(root)
+  // 根目录默认折叠，展开后各层目录仍默认折叠。
   assert.ok(title(projectLabel), '项目文件夹应显示')
-  assert.ok(title(rel('src/demo.txt')), '嵌套文件应直接显示')
-  assert.ok(title(rel('src/deep/inner.md')), '更深层文件应直接显示')
-  assert.ok(title(rel('node_modules/pkg/i.js')), '依赖目录不再被过滤')
-  assert.ok(title(rel('.env')), '隐藏文件不再被过滤')
-  assert.ok(title(rel('.git/config')), '.git 内容不再被过滤')
-  const link = title(rel('link.txt'))
-  assert.ok(link, '符号链接应列出')
-  assert.equal(link.disabled, true, '符号链接不可打开')
-  const countBefore = rows().length
   const expand = document.getElementById('expand')
   const collapse = document.getElementById('collapse')
   const checkFolder = (button, open) => {
     assert.equal(button.getAttribute('aria-expanded'), String(open))
-    assert.equal(button.textContent[0], open ? '▾' : '▸')
+    assert.equal(button.textContent[0], open ? '⌄' : '›')
   }
-  assert.equal(rows().filter(el => el.textContent.slice(1).trim() === projectLabel).length, 1)
-  assert.equal(title(rel('src')).style.paddingLeft, '20px')
-  checkFolder(title(rel('src')), true)
-  title(rel('src/deep')).click()
-  checkFolder(title(rel('src/deep')), false)
-  assert.equal(title(rel('src/deep/inner.md')), undefined)
-  title(rel('src')).click()
-  checkFolder(title(rel('src')), false)
-  assert.equal(title(rel('src/demo.txt')), undefined)
-  assert.ok(title(rel('.git/config')))
-  title(rel('src')).click()
-  assert.ok(title(rel('src/demo.txt')))
-  checkFolder(title(rel('src/deep')), false)
-  collapse.click()
+  const statusOf = row => row?.querySelector('.git-status')?.textContent
+  assert.equal(rows().filter(el => el.title === projectLabel).length, 1)
   assert.equal(rows().length, 1)
   checkFolder(title(projectLabel), false)
   title(projectLabel).click()
+  rootOpen = true
+  for (let n = 0; n < 250 && !title(rel('src')); n++) await delay(20)
+  assert.ok(title(rel('src')), '根展开后应显示直接子项')
+  checkFolder(title(rel('src')), false)
+  assert.equal(title(rel('src/demo.txt')), undefined, '子目录默认保持折叠')
+  expand.click()
+  allOpen = true
+  closedFolders.clear()
+  for (let n = 0; n < 250 && !statusOf(title(projectLabel)); n++) await delay(20)
+  assert.equal(statusOf(title(projectLabel)), 'A', '项目根采用 A > M > U')
+  const countBefore = Number(document.getElementById('rows').style.height.replace('px', ''))
+  assert.ok(await scrollTo('src/demo.txt'), '全部展开后应显示嵌套文件')
+  assert.ok(await scrollTo('src/deep/inner.md'), '更深层文件应可展开显示')
+  assert.ok(await scrollTo('node_modules/pkg/i.js'), '依赖目录不再被过滤')
+  assert.ok(await scrollTo('.env'), '隐藏文件不再被过滤')
+  assert.ok(await scrollTo('.git/config'), '.git 内容不再被过滤')
+  const link = await scrollTo('link.txt')
+  assert.ok(link, '符号链接应列出')
+  assert.equal(link.disabled, true, '符号链接不可打开')
+  const checkStatus = async (path, expected, message) => {
+    assert.equal(statusOf(await scrollTo(path)), expected, message)
+  }
+  await checkStatus('src', 'A', '目录采用 A > M > U')
+  await checkStatus('src/demo.txt', 'M', '文件保留精确修改状态')
+  await checkStatus('src/added.js', 'A', '文件保留精确添加状态')
+  await checkStatus('node_modules', 'U')
+  await checkStatus('node_modules/pkg', 'U')
+  await checkStatus('node_modules/pkg/i.js', 'U')
+  await checkStatus('modified-area', 'M')
+  await checkStatus('mixed-area', 'M', 'M 应优先于 U')
+  await checkStatus('untracked-area', 'U')
+  await scrollTo('src')
+  assert.equal(title(rel('src')).style.paddingLeft, '20px')
+  checkFolder(title(rel('src')), true)
+  await clickFolder('src/deep')
+  checkFolder(title(rel('src/deep')), false)
+  assert.equal(title(rel('src/deep/inner.md')), undefined)
+  await clickFolder('src')
+  checkFolder(title(rel('src')), false)
+  assert.equal(title(rel('src/demo.txt')), undefined)
+  await scrollTo('.git/config')
+  assert.ok(title(rel('.git/config')))
+  await clickFolder('src')
+  assert.ok(title(rel('src/demo.txt')))
+  await scrollTo('src/deep')
+  checkFolder(title(rel('src/deep')), false)
+  collapse.click()
+  allOpen = false
+  rootOpen = false
+  closedFolders.clear()
+  assert.equal(rows().length, 1)
+  checkFolder(title(projectLabel), false)
+  title(projectLabel).click()
+  rootOpen = true
+  await scrollTo('src')
   checkFolder(title(rel('src')), false)
   assert.equal(title(rel('src/demo.txt')), undefined)
   expand.click()
-  assert.equal(rows().length, countBefore)
-  assert.ok(title(rel('src/deep/inner.md')))
+  allOpen = true
+  closedFolders.clear()
+  assert.equal(Number(document.getElementById('rows').style.height.replace('px', '')), countBefore)
+  assert.ok(await scrollTo('src/deep/inner.md'))
   checkFolder(title(rel('src/deep')), true)
   console.log('单根去重、单目录开合、箭头和全部展开/收回通过')
 
   // Directory clicks and disabled rows never request an open.
-  title(rel('link.txt')).click()
-  assert.equal(title(rel('pipe')).disabled, true)
+  ;(await scrollTo('link.txt')).click()
+  assert.equal((await scrollTo('pipe')).disabled, true)
+  await scrollTo('pipe')
   title(rel('pipe')).click()
   assert.equal(requests.some(x => x.req.op === 'preview'), false)
   // The entire file button maps to the same path, even with a child target.
-  const fileButton = title(rel('src/demo.txt'))
+  const fileButton = await scrollTo('src/demo.txt')
   const child = document.createElement('span')
   fileButton.append(child)
   let observed
@@ -196,14 +286,15 @@ try {
   }
   await waitPreview('<img src=x>中文')
   assert.equal(content.childElementCount, 0)
-  assert.ok(title(rel('src/demo.txt')))
+  assert.ok(await scrollTo('src/demo.txt'))
+  assert.equal(title(rel('src/demo.txt')).getAttribute('aria-selected'), 'true')
   assert.equal(opened.length, 1)
   const realHandler = handler
   const delayed = Promise.withResolvers()
   handler = (req, ctx) => req.path === 'src/demo.txt' ? delayed.promise : realHandler(req, ctx)
-  title(rel('src/demo.txt')).click()
+  ;(await scrollTo('src/demo.txt')).click()
   const first = requests.at(-1)
-  title(rel('src/deep/inner.md')).click()
+  ;(await scrollTo('src/deep/inner.md')).click()
   assert.equal(first.signal.aborted, true)
   await waitPreview('nested')
   delayed.resolve({ error: 'late' })
@@ -211,7 +302,7 @@ try {
   assert.equal(content.textContent, 'nested')
   handler = realHandler
   writeFileSync(join(root, 'src/deep/inner.md'), Buffer.from([0]))
-  title(rel('src/deep/inner.md')).click()
+  ;(await scrollTo('src/deep/inner.md')).click()
   for (let n = 0; n < 250 && !/二进制/.test(tree.textContent); n++) await delay(20)
   assert.match(tree.textContent, /二进制/)
   assert.match(content.textContent, /请选择|请在右侧/)
@@ -227,7 +318,7 @@ try {
   }
   void notify()
   holdOpen = Promise.withResolvers()
-  const oldButton = title(rel('src/demo.txt'))
+  const oldButton = await scrollTo('src/demo.txt')
   oldButton.click()
   const oldAction = requests.at(-1)
   assert.equal(oldAction.req.op, 'preview')
@@ -308,19 +399,38 @@ try {
     { path: 'src-copy', folder: false },
   ] }
   change(idOf(linked))
-  await until(() => rows().length === 12)
+  rootOpen = false
+  allOpen = false
+  closedFolders.clear()
+  await until(() => rows().length === 3)
   const topRows = () => rows().filter(el => el.style.paddingLeft === '6px')
   assert.equal(topRows().length, 3)
   assert.match(topRows()[0].title, /one\/shared/)
   assert.match(topRows()[1].title, /two\/shared/)
   assert.equal(topRows()[2].title, 'Other / other')
-  title('shared / src').click()
-  assert.equal(title('shared / src/0.txt'), undefined)
-  assert.ok(title('shared / src/1.txt'))
+  topRows()[0].click()
+  await until(() => rows().some(el => el.title === 'shared / src'))
+  assert.equal(rows().filter(el => el.title === 'shared / src-copy').length, 1)
+  const firstSrc = rows().find(el => el.title === 'shared / src')
+  firstSrc.click()
+  assert.ok(title('shared / src/0.txt'))
+  assert.equal(title('shared / src/1.txt'), undefined)
+  topRows()[1].click()
+  await until(() => rows().filter(el => el.title === 'shared / src').length === 2)
   assert.equal(rows().filter(el => el.title === 'shared / src-copy').length, 2)
+  const secondSrc = rows().filter(el => el.title === 'shared / src')
+    .find(el => el.getAttribute('aria-expanded') === 'false')
+  secondSrc.click()
+  assert.ok(title('shared / src/0.txt'))
+  assert.ok(title('shared / src/1.txt'))
   collapse.click()
+  rootOpen = false
+  allOpen = false
+  closedFolders.clear()
   assert.equal(rows().length, 3)
   expand.click()
+  allOpen = true
+  closedFolders.clear()
   assert.equal(rows().length, 12)
   console.log('多项目、同名多根、独立开合与相似前缀通过')
 
@@ -333,7 +443,8 @@ try {
   change(idOf(linked))
   await until(() => tree.textContent.includes('请求失败'))
   rows()[0].click()
-  rows()[0].click()
+  rootOpen = true
+  allOpen = false
   await until(() => title('shared / retry.txt'))
   assert.equal(attempts, 2)
 
@@ -399,18 +510,16 @@ try {
   for (const b of roster) {
     const expected = real.setups.filter(s => b.projectId && s.projectId === b.projectId &&
       s.hostId === 'local' && s.setupState === 'ready').map(s => s.displayName).sort()
-    const name = names.find(n => n.id === b.id)?.name
     change(idOf(b))
     assert.equal(rows().length, 0)
     for (let n = 0; n < 500 && tree.textContent.includes('正在读取'); n++) await delay(20)
     const projects = rows().filter(el => el.style.paddingLeft === '6px').map(el => el.title).sort()
-    assert.equal(resolvedBot, b.id, name)
-    assert.deepEqual(projects, expected, name)
+    assert.ok(resolvedBot === b.id, '本机 Bot 上下文应匹配')
+    assert.ok(projects.join('\n') === expected.join('\n'), '应仅显示当前 Bot 的就绪关联项目')
     assert.equal(rows().length, expected.length, '空文件替身下每个根只能出现一层')
     assert.equal(collapse.disabled, !expected.length)
     assert.equal(expand.disabled, !expected.length)
     if (!expected.length) assert.match(tree.textContent, /没有直接关联的项目/)
-    console.log(name, b.id, projects)
   }
   change(null)
   assert.equal(rows().length, 0)

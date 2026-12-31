@@ -13,9 +13,16 @@ nav button:disabled{opacity:.45;cursor:default}
 #rows{position:relative}
 #rows button{position:absolute;white-space:nowrap;left:0}
 #rows button[aria-expanded]{font-weight:550}
-#tree button{display:block;border:0;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis;border-radius:6px;cursor:pointer;color:inherit;background:transparent;font:inherit;padding:3px 6px}
+#tree button{display:flex;align-items:center;gap:6px;border:0;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis;border-radius:6px;cursor:pointer;color:inherit;background:transparent;font:inherit;padding:3px 6px}
 #tree button:hover,nav button:enabled:hover{background:color-mix(in srgb,#5986ef 18%,transparent)}
+#tree button[aria-selected="true"]{background:color-mix(in srgb,#5986ef 23%,transparent)}
+#tree button:focus-visible{outline:2px solid var(--orca-ring);outline-offset:-2px}
 #tree button:disabled{opacity:.5;cursor:default}
+#tree .row-icon{width:16px;height:16px;flex:none;opacity:.82}
+#tree .row-label{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis}
+#tree .git-status{flex:none;font-size:12px;font-weight:650;line-height:1}
+#tree .git-status[data-status="A"],#tree .git-status[data-status="U"]{color:#4b8b32}
+#tree .git-status[data-status="M"]{color:#a16207}
 small{display:block;opacity:.8;padding:2px 6px;overflow-wrap:anywhere}
 </style>
 <main>
@@ -23,20 +30,23 @@ small{display:block;opacity:.8;padding:2px 6px;overflow-wrap:anywhere}
 <button id="expand" aria-controls="tree">全部展开</button>
 <button id="collapse" aria-controls="tree">全部收回</button>
 </nav>
-<div id="tree"><div id="message" role="status"></div><div id="rows"></div></div>
+<div id="tree"><div id="message" role="status"></div><div id="rows" role="tree" aria-label="项目文件"></div></div>
 </main>`
 
-type Entry = { path: string; folder: boolean; link?: boolean; special?: boolean }
+type GitStatus = 'A' | 'U' | 'M'
+type Entry = { path: string; folder: boolean; link?: boolean; special?: boolean; gitStatus?: GitStatus }
 type Root = { id: string; project: string; name: string }
 type Reply = {
   bot?: string
   roots?: Root[]
   rows?: Entry[]
+  rootStatus?: GitStatus
   error?: string
   stale?: boolean
 }
 const tree = document.getElementById('tree') as HTMLElement
 const files = new Map<string, Entry[]>()
+const rootStatuses = new Map<string, GitStatus>()
 const list = document.getElementById('rows') as HTMLElement
 const message = document.getElementById('message') as HTMLElement
 const expand = document.getElementById('expand') as HTMLButtonElement
@@ -45,10 +55,11 @@ const collapse = document.getElementById('collapse') as HTMLButtonElement
 const exceptions = new Set<Root | Entry>()
 const pending = new Set<Root>()
 const failures = new Map<Root, string>()
-let defaultOpen = true
+let defaultOpen = false
 let roots: Root[] = []
 let workspaceId = ''
 let bot = ''
+let selectedFile = ''
 let notice = ''
 let loading = true
 let gen = 0
@@ -73,13 +84,15 @@ function clearNow() {
   opening = undefined
   roots = []
   bot = ''
+  selectedFile = ''
   notice = ''
   loading = true
   files.clear()
+  rootStatuses.clear()
   pending.clear()
   failures.clear()
   exceptions.clear()
-  defaultOpen = true
+  defaultOpen = false
   tree.scrollTop = 0
   render()
 }
@@ -117,7 +130,11 @@ async function loadRoot(root: Root) {
   pending.delete(root)
   if (result.stale) return switchSoon()
   if (result.error) failures.set(root, result.error)
-  else files.set(root.id, result.rows || [])
+  else {
+    files.set(root.id, result.rows || [])
+    if (result.rootStatus) rootStatuses.set(root.id, result.rootStatus)
+    else rootStatuses.delete(root.id)
+  }
   render()
 }
 
@@ -166,6 +183,16 @@ function toggle(node: Root | Entry, index: number) {
   mounted.get(index)?.focus({ preventScroll: true })
 }
 
+function appendStatus(button: HTMLButtonElement, status?: GitStatus) {
+  if (!status) return
+  const marker = document.createElement('span')
+  marker.className = 'git-status'
+  marker.dataset.status = status
+  marker.textContent = status
+  marker.setAttribute('aria-label', 'Git ' + status)
+  button.append(marker)
+}
+
 function makeRow(index: number) {
   const { root, entry, label } = visible[index]
   const button = document.createElement('button')
@@ -176,26 +203,66 @@ function makeRow(index: number) {
   button.style.top = index * height + 'px'
   button.style.height = height + 'px'
   const name = entry ? entry.path.slice(entry.path.lastIndexOf('/') + 1) : label!
+  button.setAttribute('role', 'treeitem')
+  button.setAttribute('aria-level', String(depth + 1))
   button.title = entry ? root.name + ' / ' + entry.path : name
+  const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  icon.setAttribute('viewBox', '0 0 16 16')
+  icon.setAttribute('class', 'row-icon')
+  icon.setAttribute('aria-hidden', 'true')
+  const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path')
   if (entry?.link || entry?.special) {
-    button.textContent = (entry.link ? '↗  ' : '–  ') + name
+    shape.setAttribute('d', entry.link
+      ? 'M9 2h5v5h-1.5V4.56L7.28 9.78l-1.06-1.06 5.22-5.22H9V2ZM3 4h4v1.5H3v7h7v-4h1.5v4A1.5 1.5 0 0 1 10 14H3a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 3 4Z'
+      : 'M3 2.5h6l4 4V13A1.5 1.5 0 0 1 11.5 14h-8A1.5 1.5 0 0 1 2 12.5v-8A2 2 0 0 1 3 2.5Zm5.5 1.4V7H11L8.5 3.9ZM4 9h7v1H4V9Zm0 2h7v1H4v-1Z')
+    icon.append(shape)
+    button.append(icon)
+    const text = document.createElement('span')
+    text.className = 'row-label'
+    text.textContent = name
+    button.append(text)
     button.disabled = true
   } else if (!entry || entry.folder) {
     const node = entry || root
     const open = isOpen(node)
     button.setAttribute('aria-expanded', String(open))
-    button.textContent = (open ? '▾  ' : '▸  ') + name
+    button.setAttribute('aria-selected', 'false')
+    shape.setAttribute('d', open
+      ? 'M1.5 4A1.5 1.5 0 0 1 3 2.5h3l1.4 1.5h5.1A1.5 1.5 0 0 1 14 5.5v6a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V4Z'
+      : 'M2.5 2.5h3l1.4 1.5H13A1.5 1.5 0 0 1 14.5 5.5v6A1.5 1.5 0 0 1 13 13H3A1.5 1.5 0 0 1 1.5 11.5V4A1.5 1.5 0 0 1 3 2.5Z')
+    icon.append(shape)
+    button.append(document.createTextNode(open ? '⌄' : '›'))
+    button.append(icon)
+    const text = document.createElement('span')
+    text.className = 'row-label'
+    text.textContent = name
+    button.append(text)
+    appendStatus(button, entry ? entry.gitStatus : rootStatuses.get(root.id))
     button.onclick = () => {
       if (!entry && !isOpen(root) && !files.has(root.id)) void loadRoot(root)
       toggle(node, index)
     }
   } else {
-    button.textContent = '·  ' + name
+    shape.setAttribute('d', 'M3 1.5h6l4 4v9H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5Zm5.5 1.6V6H11L8.5 3.1ZM4 8h7v1H4V8Zm0 2h7v1H4v-1Z')
+    icon.append(shape)
+    button.append(icon)
+    const text = document.createElement('span')
+    text.className = 'row-label'
+    text.textContent = name
+    button.append(text)
     button.setAttribute('aria-label', '只读预览 ' + entry.path)
+    button.setAttribute('aria-selected', String(selectedFile === root.id + '\0' + entry.path))
+    appendStatus(button, entry.gitStatus)
     // Use the bound entry, never a scroll index or text from the click target.
     const generation = gen
     button.onclick = () => {
-      if (generation === gen && button.isConnected) void previewFile(root, entry.path)
+      if (generation === gen && button.isConnected) {
+        selectedFile = root.id + '\0' + entry.path
+        render()
+        const rowIndex = visible.findIndex(row => row.root === root && row.entry?.path === entry.path)
+        mounted.get(rowIndex)?.focus({ preventScroll: true })
+        void previewFile(root, entry.path)
+      }
     }
   }
   return button

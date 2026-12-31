@@ -11,6 +11,8 @@ const run = promisify(execFile)
 const cli = '/Applications/Orca.app/Contents/Resources/bin/orca'
 const helper = fileURLToPath(new URL('./browse.py', import.meta.url))
 type Request = { token?: string; workspaceId?: string; op?: string; bot?: string; root?: string; path?: unknown }
+type GitStatus = 'A' | 'U' | 'M'
+const gitStatusPriority: Record<GitStatus, number> = { U: 1, M: 2, A: 3 }
 
 export async function command(args: string[], signal?: AbortSignal) {
   const { stdout } = await run(cli, args, {
@@ -66,6 +68,35 @@ export async function bots(): Promise<Bot[]> {
   const { stdout } = await run('/usr/bin/sqlite3',
     ['-init', '/dev/null', '-readonly', '-json', db, sql], { timeout: 3000 })
   return JSON.parse(stdout.trim() || '[]')
+}
+
+async function readGitStatus(root: string): Promise<Map<string, GitStatus>> {
+  const statuses = new Map<string, GitStatus>()
+  try {
+    const { stdout } = await run('/usr/bin/git', [
+      '--no-optional-locks',
+      '-c', 'core.fsmonitor=false',
+      '-c', 'core.untrackedCache=false',
+      '-c', 'core.quotepath=false',
+      '-C', root,
+      'status', '--porcelain=v1', '-z', '--untracked-files=all', '--', '.',
+    ], { timeout: 8000, maxBuffer: 32 * 1024 * 1024 })
+    const records = stdout.split('\0')
+    for (let index = 0; index < records.length; index++) {
+      const record = records[index]
+      if (!record || record.length < 4) continue
+      const code = record.slice(0, 2)
+      const path = record.slice(3)
+      if (code === '??') statuses.set(path, 'U')
+      else if (code.includes('A')) statuses.set(path, 'A')
+      else if (/[MRTC]/.test(code)) statuses.set(path, 'M')
+      // Porcelain -z includes a second NUL-delimited path for renames/copies.
+      if (/[RC]/.test(code)) index++
+    }
+  } catch {
+    // Non-Git projects and status failures keep the file tree usable without markers.
+  }
+  return statuses
 }
 
 export default function activate(orca: OrcaWorkerApi) {
@@ -156,7 +187,29 @@ export function register(
         )
         const result = JSON.parse(stdout)
         if (result.error) return { error: result.error }
-        return { rows: result.rows }
+        const status = await readGitStatus(target.path)
+        const folderStatuses = new Map<string, GitStatus>()
+        let rootStatus: GitStatus | undefined
+        for (const row of (result.rows || []) as { path: string; folder: boolean }[]) {
+          if (row.folder) continue
+          const fileStatus = status.get(row.path)
+          if (!fileStatus) continue
+          if (!rootStatus || gitStatusPriority[fileStatus] > gitStatusPriority[rootStatus])
+            rootStatus = fileStatus
+          let separator = row.path.lastIndexOf('/')
+          while (separator >= 0) {
+            const parent = row.path.slice(0, separator)
+            const previous = folderStatuses.get(parent)
+            if (!previous || gitStatusPriority[fileStatus] > gitStatusPriority[previous])
+              folderStatuses.set(parent, fileStatus)
+            separator = parent.lastIndexOf('/')
+          }
+        }
+        const rows = (result.rows || []).map((row: { path: string; folder: boolean }) => {
+          const gitStatus = row.folder ? folderStatuses.get(row.path) : status.get(row.path)
+          return gitStatus ? { ...row, gitStatus } : row
+        })
+        return { rows, ...(rootStatus ? { rootStatus } : {}) }
       }
       if (op !== 'preview' || typeof path !== 'string')
         return { error: '请求不完整，请重新打开面板。' }
