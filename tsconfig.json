@@ -1,0 +1,5 @@
+{
+  "extends": "./.orca/types/tsconfig.json",
+  "compilerOptions": { "skipLibCheck": true },
+  "include": ["*.ts", "node_modules/@types/node/index.d.ts"]
+}

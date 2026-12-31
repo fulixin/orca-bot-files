@@ -1,0 +1,37 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-files",
+  "name": "Bot 项目文件",
+  "description": "无过滤展示当前 Bot 关联项目的全部文件，切换即清空，在当前 Bot 中央标签页只读预览文本文件。",
+  "license": "MIT",
+  "version": "0.1.9",
+  "engines": { "orca": ">=1.4.327" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.ts",
+  "contributes": {
+    "events": [{ "on": "workspace.changed" }],
+    "customEditors": [
+      {
+        "id": "preview",
+        "title": "只读预览",
+        "extensions": [".orcabotview"],
+        "entry": "editor.ts",
+        "priority": "default"
+      }
+    ],
+    "panels": [
+      {
+        "id": "files",
+        "title": "Bot 文件",
+        "icon": "folder",
+        "entry": "panel.ts",
+        "ui": "html"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "storage:own" }
+  ]
+}
